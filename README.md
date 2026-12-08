@@ -6,6 +6,12 @@ A production-oriented, single-clinic, multi-doctor Dental Clinic Management Syst
 
 ---
 
+## Project Roadmap
+
+![Dental Clinic Management System Roadmap](Documentation/dcms-roadmap.png)
+
+---
+
 ## Key Capabilities
 
 - **Role-Based Access Control (`Admin`, `Receptionist`, `Doctor`, `Accountant`):** Enforced strictly at the ASP.NET Core backend policy and service layers, with immutable `AuditLog` tracking.
