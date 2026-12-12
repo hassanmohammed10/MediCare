@@ -40,6 +40,7 @@ public interface IApplicationDbContext
         Func<CancellationToken, Task<TResult>> operation,
         CancellationToken ct = default);
     Task AcquireBookingLockAsync(int doctorId, int? operatoryId, CancellationToken ct = default);
+    Task AcquireNamedLockAsync(string resourceName, CancellationToken ct = default);
 }
 
 public interface ICurrentUserService
@@ -48,6 +49,7 @@ public interface ICurrentUserService
     int UserIdRequired { get; }
     string? Email { get; }
     int? DoctorId { get; }
+    int? PatientId { get; }
     IReadOnlyCollection<string> Roles { get; }
     bool IsInRole(string role);
     string? IpAddress { get; }
@@ -78,7 +80,9 @@ public sealed record IdentityUserSummary(
     bool IsActive,
     IReadOnlyList<string> Roles,
     int? DoctorId,
-    DateTime CreatedAtUtc);
+    DateTime CreatedAtUtc,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? SecurityStamp = null,
+    int? PatientId = null);
 
 public interface IIdentityService
 {
@@ -92,6 +96,7 @@ public interface IIdentityService
     Task AdminResetPasswordAsync(int userId, string newPassword, CancellationToken ct = default);
     Task<bool> UserExistsInRoleAsync(int userId, string role, CancellationToken ct = default);
     Task<int> CountActiveUsersInRoleAsync(string role, CancellationToken ct = default);
+    Task DeleteUserAsync(int userId, CancellationToken ct = default);
 }
 
 public interface IJwtTokenService

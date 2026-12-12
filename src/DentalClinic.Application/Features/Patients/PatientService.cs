@@ -115,9 +115,21 @@ public sealed class CreatePatientRequestValidator : AbstractValidator<CreatePati
         RuleFor(x => x.LastName).NotEmpty().MaximumLength(80);
         RuleFor(x => x.DateOfBirth).LessThanOrEqualTo(DateOnly.FromDateTime(DateTime.UtcNow));
         RuleFor(x => x.Gender).IsInEnum();
-        RuleFor(x => x.Phone).NotEmpty().MaximumLength(30);
+        RuleFor(x => x.Phone).NotEmpty().MaximumLength(30)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").WithMessage("Phone number must contain 7 to 20 valid phone characters.");
+        RuleFor(x => x.AlternatePhone)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").When(x => !string.IsNullOrWhiteSpace(x.AlternatePhone))
+            .MaximumLength(30);
         RuleFor(x => x.Email).EmailAddress().When(x => !string.IsNullOrWhiteSpace(x.Email)).MaximumLength(150);
         RuleFor(x => x.NationalId).MaximumLength(30);
+        RuleFor(x => x.Address).MaximumLength(300);
+        RuleFor(x => x.EmergencyContactName).MaximumLength(120);
+        RuleFor(x => x.EmergencyContactPhone)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").When(x => !string.IsNullOrWhiteSpace(x.EmergencyContactPhone))
+            .MaximumLength(30);
+        RuleFor(x => x.Allergies).MaximumLength(500);
+        RuleFor(x => x.ChronicConditions).MaximumLength(500);
+        RuleFor(x => x.MedicalNotes).MaximumLength(1000);
     }
 }
 
@@ -129,8 +141,21 @@ public sealed class UpdatePatientRequestValidator : AbstractValidator<UpdatePati
         RuleFor(x => x.LastName).NotEmpty().MaximumLength(80);
         RuleFor(x => x.DateOfBirth).LessThanOrEqualTo(DateOnly.FromDateTime(DateTime.UtcNow));
         RuleFor(x => x.Gender).IsInEnum();
-        RuleFor(x => x.Phone).NotEmpty().MaximumLength(30);
+        RuleFor(x => x.Phone).NotEmpty().MaximumLength(30)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").WithMessage("Phone number must contain 7 to 20 valid phone characters.");
+        RuleFor(x => x.AlternatePhone)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").When(x => !string.IsNullOrWhiteSpace(x.AlternatePhone))
+            .MaximumLength(30);
         RuleFor(x => x.Email).EmailAddress().When(x => !string.IsNullOrWhiteSpace(x.Email)).MaximumLength(150);
+        RuleFor(x => x.NationalId).MaximumLength(30);
+        RuleFor(x => x.Address).MaximumLength(300);
+        RuleFor(x => x.EmergencyContactName).MaximumLength(120);
+        RuleFor(x => x.EmergencyContactPhone)
+            .Matches(@"^\+?[0-9\s\-\(\)]{7,20}$").When(x => !string.IsNullOrWhiteSpace(x.EmergencyContactPhone))
+            .MaximumLength(30);
+        RuleFor(x => x.Allergies).MaximumLength(500);
+        RuleFor(x => x.ChronicConditions).MaximumLength(500);
+        RuleFor(x => x.MedicalNotes).MaximumLength(1000);
     }
 }
 
@@ -195,12 +220,12 @@ public class PatientService : IPatientService
                 p.Phone.Contains(s));
         }
 
+        bool canSeeClinicalAlertFlag = !_currentUser.IsInRole(ClinicRoles.Accountant) || _currentUser.IsInRole(ClinicRoles.Admin);
+
         if (gender.HasValue) q = q.Where(p => p.Gender == gender.Value);
         if (isActive.HasValue) q = q.Where(p => p.IsActive == isActive.Value);
-        if (hasAlerts == true)
+        if (hasAlerts == true && canSeeClinicalAlertFlag)
             q = q.Where(p => (p.Allergies != null && p.Allergies != "") || (p.ChronicConditions != null && p.ChronicConditions != ""));
-
-        bool canSeeClinicalAlertFlag = !_currentUser.IsInRole(ClinicRoles.Accountant) || _currentUser.IsInRole(ClinicRoles.Admin);
 
         q = query.SortBy?.ToLowerInvariant() switch
         {
@@ -226,6 +251,7 @@ public class PatientService : IPatientService
 
     public async Task<PatientDetailDto> GetByIdAsync(int id, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(id);
         var p = await _db.Patients.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw new NotFoundException(nameof(Patient), id);
 
@@ -234,6 +260,7 @@ public class PatientService : IPatientService
 
     public async Task<PatientOverviewDto> GetOverviewAsync(int id, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(id);
         var patient = await _db.Patients.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id, ct)
             ?? throw new NotFoundException(nameof(Patient), id);
 
@@ -286,29 +313,35 @@ public class PatientService : IPatientService
         if (nationalId is not null && await _db.Patients.AnyAsync(p => p.NationalId == nationalId, ct))
             throw new ConflictException($"A patient with National ID '{nationalId}' already exists.");
 
-        var nextNum = (await _db.Patients.MaxAsync(p => (int?)p.Id, ct) ?? 0) + 1;
-        var entity = new Patient
+        var entity = await _db.ExecuteInTransactionAsync(async innerCt =>
         {
-            PatientCode = $"PAT-{nextNum:D4}",
-            FirstName = request.FirstName.Trim(),
-            LastName = request.LastName.Trim(),
-            DateOfBirth = request.DateOfBirth,
-            Gender = request.Gender,
-            Phone = request.Phone.Trim(),
-            AlternatePhone = request.AlternatePhone?.Trim(),
-            Email = request.Email?.Trim(),
-            NationalId = nationalId,
-            Address = request.Address?.Trim(),
-            EmergencyContactName = request.EmergencyContactName?.Trim(),
-            EmergencyContactPhone = request.EmergencyContactPhone?.Trim(),
-            Allergies = request.Allergies?.Trim(),
-            ChronicConditions = request.ChronicConditions?.Trim(),
-            MedicalNotes = request.MedicalNotes?.Trim(),
-            IsActive = true
-        };
+            await _db.AcquireNamedLockAsync("DCMS_CodeGen_Patient", innerCt);
+            var nextNum = (await _db.Patients.MaxAsync(p => (int?)p.Id, innerCt) ?? 0) + 1;
+            var created = new Patient
+            {
+                PatientCode = $"PAT-{nextNum:D4}",
+                FirstName = request.FirstName.Trim(),
+                LastName = request.LastName.Trim(),
+                DateOfBirth = request.DateOfBirth,
+                Gender = request.Gender,
+                Phone = request.Phone.Trim(),
+                AlternatePhone = request.AlternatePhone?.Trim(),
+                Email = request.Email?.Trim(),
+                NationalId = nationalId,
+                Address = request.Address?.Trim(),
+                EmergencyContactName = request.EmergencyContactName?.Trim(),
+                EmergencyContactPhone = request.EmergencyContactPhone?.Trim(),
+                Allergies = request.Allergies?.Trim(),
+                ChronicConditions = request.ChronicConditions?.Trim(),
+                MedicalNotes = request.MedicalNotes?.Trim(),
+                IsActive = true
+            };
 
-        _db.Patients.Add(entity);
-        await _db.SaveChangesAsync(ct);
+            _db.Patients.Add(created);
+            await _db.SaveChangesAsync(innerCt);
+            return created;
+        }, ct);
+
         await _audit.LogAsync("PatientCreated", nameof(Patient), entity.Id.ToString(), null, new { entity.PatientCode }, ct: ct);
 
         return MapDetailDto(entity);
@@ -316,6 +349,7 @@ public class PatientService : IPatientService
 
     public async Task<PatientDetailDto> UpdateAsync(int id, UpdatePatientRequest request, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(id);
         await _updateValidator.EnsureValidAsync(request, ct);
 
         var entity = await _db.Patients.FirstOrDefaultAsync(p => p.Id == id, ct)
@@ -339,7 +373,11 @@ public class PatientService : IPatientService
         entity.Address = request.Address?.Trim();
         entity.EmergencyContactName = request.EmergencyContactName?.Trim();
         entity.EmergencyContactPhone = request.EmergencyContactPhone?.Trim();
-        entity.IsActive = request.IsActive;
+
+        if (_currentUser.IsInRole(ClinicRoles.Admin))
+        {
+            entity.IsActive = request.IsActive;
+        }
 
         // Only Doctors or Admin can update clinical allergy/chronic medical alerts; Receptionists update demographics only
         if (_currentUser.IsInRole(ClinicRoles.Doctor) || _currentUser.IsInRole(ClinicRoles.Admin))
@@ -395,6 +433,12 @@ public class PatientService : IPatientService
         long length,
         CancellationToken ct = default)
     {
+        if (!Enum.IsDefined(category))
+            throw new ValidationAppException("category", "Invalid attachment category.");
+
+        if (notes is { Length: > 500 })
+            throw new ValidationAppException("notes", "Attachment notes cannot exceed 500 characters.");
+
         if (!await _db.Patients.AnyAsync(p => p.Id == patientId, ct))
             throw new NotFoundException(nameof(Patient), patientId);
 
@@ -425,7 +469,15 @@ public class PatientService : IPatientService
         };
 
         _db.PatientAttachments.Add(entity);
-        await _db.SaveChangesAsync(ct);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch
+        {
+            await _fileStorage.DeleteIfExistsAsync(patientId, stored.StoredFileName, CancellationToken.None);
+            throw;
+        }
         await _audit.LogAsync("PatientAttachmentUploaded", nameof(PatientAttachment), entity.Id.ToString(), null, new { patientId, category, stored.FileSizeBytes }, ct: ct);
 
         return new PatientAttachmentDto(
@@ -468,6 +520,15 @@ public class PatientService : IPatientService
         _currentUser.IsInRole(ClinicRoles.Receptionist) &&
         !_currentUser.IsInRole(ClinicRoles.Admin) &&
         !_currentUser.IsInRole(ClinicRoles.Doctor);
+
+    private void EnsurePatientSelfAccess(int targetPatientId)
+    {
+        bool isPatientOnly =
+            _currentUser.IsInRole(ClinicRoles.Patient) &&
+            !ClinicRoles.Staff.Any(r => _currentUser.IsInRole(r));
+        if (isPatientOnly && _currentUser.PatientId != targetPatientId)
+            throw new ForbiddenException("Patients may only access their own profile and records.");
+    }
 
     private PatientDetailDto MapDetailDto(Patient p)
     {

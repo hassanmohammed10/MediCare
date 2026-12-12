@@ -28,6 +28,12 @@ public class AuthController : ControllerBase
     public async Task<ActionResult<AuthResponse>> Login([FromBody] LoginRequest request, CancellationToken ct) =>
         Ok(await _authService.LoginAsync(request, ct));
 
+    [HttpPost("register-patient")]
+    [AllowAnonymous]
+    [EnableRateLimiting(ServiceExtensions.AuthRateLimitPolicy)]
+    public async Task<ActionResult<AuthResponse>> RegisterPatient([FromBody] RegisterPatientRequest request, CancellationToken ct) =>
+        StatusCode(StatusCodes.Status201Created, await _authService.RegisterPatientAsync(request, ct));
+
     [HttpPost("refresh-token")]
     [AllowAnonymous]
     [EnableRateLimiting(ServiceExtensions.AuthRateLimitPolicy)]
@@ -55,6 +61,6 @@ public class AuthController : ControllerBase
     public async Task<ActionResult<IdentityUserSummary>> Me(CancellationToken ct)
     {
         var user = await _identity.GetUserByIdAsync(_currentUser.UserIdRequired, ct);
-        return user is null ? Unauthorized() : Ok(user);
+        return user is null || !user.IsActive ? Unauthorized() : Ok(user);
     }
 }

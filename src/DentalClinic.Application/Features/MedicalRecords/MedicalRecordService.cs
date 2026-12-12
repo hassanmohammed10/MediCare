@@ -78,11 +78,14 @@ public sealed class CreateMedicalRecordValidator : AbstractValidator<CreateMedic
     {
         RuleFor(x => x.PatientId).GreaterThan(0);
         RuleFor(x => x.ChiefComplaint).NotEmpty().MaximumLength(500);
+        RuleFor(x => x.MedicalHistoryUpdate).MaximumLength(1000);
         RuleFor(x => x.ExaminationFindings).NotEmpty().MaximumLength(2000);
         RuleFor(x => x.ClinicalNotes).MaximumLength(4000);
         RuleForEach(x => x.Diagnoses).ChildRules(d =>
         {
             d.RuleFor(i => i.Description).NotEmpty().MaximumLength(500);
+            d.RuleFor(i => i.Code).MaximumLength(30);
+            d.RuleFor(i => i.Surfaces).MaximumLength(10);
             d.RuleFor(i => i.Severity).IsInEnum();
         });
     }
@@ -123,6 +126,14 @@ public class MedicalRecordService : IMedicalRecordService
 
     public async Task<PagedResult<MedicalRecordDto>> ListAsync(PagedQuery query, int? patientId, int? doctorId, CancellationToken ct = default)
     {
+        if (IsPatientOnly())
+        {
+            var ownPatientId = RequireOwnPatientId();
+            if (patientId.HasValue && patientId.Value != ownPatientId)
+                throw new ForbiddenException("Patients may only access their own dental records.");
+            patientId = ownPatientId;
+        }
+
         var q = _db.MedicalRecords.AsNoTracking()
             .Include(m => m.Patient)
             .Include(m => m.Doctor)
@@ -153,6 +164,7 @@ public class MedicalRecordService : IMedicalRecordService
 
     public async Task<IReadOnlyList<MedicalRecordDto>> GetByPatientAsync(int patientId, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(patientId);
         if (!await _db.Patients.AnyAsync(p => p.Id == patientId, ct))
             throw new NotFoundException(nameof(Patient), patientId);
 
@@ -178,13 +190,28 @@ public class MedicalRecordService : IMedicalRecordService
             .FirstOrDefaultAsync(m => m.Id == id, ct)
             ?? throw new NotFoundException(nameof(MedicalRecord), id);
 
+        EnsurePatientSelfAccess(item.PatientId);
         return MapDto(item);
+    }
+
+    private bool IsPatientOnly() =>
+        _currentUser.IsInRole(ClinicRoles.Patient) &&
+        !ClinicRoles.Staff.Any(r => _currentUser.IsInRole(r));
+
+    private int RequireOwnPatientId() =>
+        _currentUser.PatientId
+        ?? throw new ForbiddenException("Your account is not linked to an active patient profile.");
+
+    private void EnsurePatientSelfAccess(int targetPatientId)
+    {
+        if (IsPatientOnly() && RequireOwnPatientId() != targetPatientId)
+            throw new ForbiddenException("Patients may only access their own dental records.");
     }
 
     public async Task<MedicalRecordDto> CreateAsync(CreateMedicalRecordRequest request, CancellationToken ct = default)
     {
         await _createValidator.EnsureValidAsync(request, ct);
-        var doctorId = RequireDoctorId();
+        var doctorId = await RequireActiveDoctorIdAsync(ct);
 
         if (!await _db.Patients.AnyAsync(p => p.Id == request.PatientId, ct))
             throw new NotFoundException(nameof(Patient), request.PatientId);
@@ -245,7 +272,7 @@ public class MedicalRecordService : IMedicalRecordService
         if (request.Diagnoses.Any(d => string.IsNullOrWhiteSpace(d.Description) || d.Description.Trim().Length > 500 || !Enum.IsDefined(d.Severity)))
             throw new ValidationAppException("diagnoses", "Each diagnosis must have a valid severity and non-empty description (max 500 chars).");
 
-        var doctorId = RequireDoctorId();
+        var doctorId = await RequireActiveDoctorIdAsync(ct);
         var record = await _db.MedicalRecords
             .Include(m => m.Diagnoses)
             .FirstOrDefaultAsync(m => m.Id == id, ct)
@@ -287,7 +314,7 @@ public class MedicalRecordService : IMedicalRecordService
 
     public async Task<MedicalRecordDto> FinalizeAsync(int id, CancellationToken ct = default)
     {
-        var doctorId = RequireDoctorId();
+        var doctorId = await RequireActiveDoctorIdAsync(ct);
         var record = await _db.MedicalRecords.FirstOrDefaultAsync(m => m.Id == id, ct)
             ?? throw new NotFoundException(nameof(MedicalRecord), id);
 
@@ -302,10 +329,10 @@ public class MedicalRecordService : IMedicalRecordService
 
     public async Task<MedicalRecordAddendumDto> AddAddendumAsync(int id, CreateAddendumRequest request, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(request.AddendumNote))
-            throw new ValidationAppException("addendumNote", "Addendum text cannot be empty.");
+        if (string.IsNullOrWhiteSpace(request.AddendumNote) || request.AddendumNote.Trim().Length > 2000)
+            throw new ValidationAppException("addendumNote", "Addendum text is required and cannot exceed 2000 characters.");
 
-        var doctorId = RequireDoctorId();
+        var doctorId = await RequireActiveDoctorIdAsync(ct);
         var record = await _db.MedicalRecords.FirstOrDefaultAsync(m => m.Id == id, ct)
             ?? throw new NotFoundException(nameof(MedicalRecord), id);
 
@@ -332,8 +359,17 @@ public class MedicalRecordService : IMedicalRecordService
         return new MedicalRecordAddendumDto(addendum.Id, addendum.AuthorDoctorId, doctorName, addendum.AddendumNote, addendum.CreatedAtUtc);
     }
 
-    private int RequireDoctorId() =>
-        _currentUser.DoctorId ?? throw new ForbiddenException("Only authenticated Doctors with an active Doctor profile may perform clinical charting.");
+    private async Task<int> RequireActiveDoctorIdAsync(CancellationToken ct)
+    {
+        var doctorId = _currentUser.DoctorId
+            ?? throw new ForbiddenException("Only authenticated Doctors with an active Doctor profile may perform clinical charting.");
+
+        var isActive = await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct);
+        if (!isActive)
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
+
+        return doctorId;
+    }
 
     private static Diagnosis BuildDiagnosisEntity(DiagnosisInput input, DateTime now)
     {

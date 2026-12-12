@@ -129,6 +129,7 @@ public class DentalChartService : IDentalChartService
 
     public async Task<PatientDentalChartDto> GetPatientChartAsync(int patientId, DateTime? asOfUtc, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(patientId);
         var patient = await _db.Patients.AsNoTracking()
             .FirstOrDefaultAsync(p => p.Id == patientId, ct)
             ?? throw new NotFoundException(nameof(Patient), patientId);
@@ -165,7 +166,10 @@ public class DentalChartService : IDentalChartService
             .ToListAsync(ct);
 
         var itemsQuery = _db.TreatmentItems.AsNoTracking()
-            .Where(ti => ti.TreatmentPlan.PatientId == patientId && ti.ToothNumber != null && ti.Status != TreatmentItemStatus.Cancelled);
+            .Where(ti => ti.TreatmentPlan.PatientId == patientId
+                && ti.TreatmentPlan.Status != TreatmentPlanStatus.Cancelled
+                && ti.ToothNumber != null
+                && ti.Status != TreatmentItemStatus.Cancelled);
         if (asOfUtc.HasValue)
             itemsQuery = itemsQuery.Where(ti => ti.CreatedAtUtc <= asOfUtc.Value);
 
@@ -197,6 +201,18 @@ public class DentalChartService : IDentalChartService
     {
         var doctorId = _currentUser.DoctorId
             ?? throw new ForbiddenException("Only authenticated Doctors may chart tooth conditions.");
+
+        if (!await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct))
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
+
+        if (!Enum.IsDefined(request.ConditionType))
+            throw new ValidationAppException("conditionType", "Invalid tooth condition type.");
+
+        if (request.Severity.HasValue && !Enum.IsDefined(request.Severity.Value))
+            throw new ValidationAppException("severity", "Invalid severity level.");
+
+        if (request.Notes is { Length: > 500 })
+            throw new ValidationAppException("notes", "Condition notes cannot exceed 500 characters.");
 
         if (!await _db.Patients.AnyAsync(p => p.Id == patientId, ct))
             throw new NotFoundException(nameof(Patient), patientId);
@@ -271,6 +287,7 @@ public class DentalChartService : IDentalChartService
 
     public async Task<ToothHistoryDto> GetToothHistoryAsync(int patientId, byte toothNumber, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(patientId);
         if (!await _db.Patients.AnyAsync(p => p.Id == patientId, ct))
             throw new NotFoundException(nameof(Patient), patientId);
 
@@ -301,6 +318,16 @@ public class DentalChartService : IDentalChartService
             conditions.Select(c => MapConditionDto(c, def.IsPosterior)).ToList(),
             diagnoses,
             procedures);
+    }
+
+    private void EnsurePatientSelfAccess(int targetPatientId)
+    {
+        if (_currentUser.IsInRole(ClinicRoles.Patient) &&
+            !ClinicRoles.Staff.Any(r => _currentUser.IsInRole(r)) &&
+            _currentUser.PatientId != targetPatientId)
+        {
+            throw new ForbiddenException("Patients may only access their own dental chart.");
+        }
     }
 
     private static ToothConditionDto MapConditionDto(ToothCondition c, bool isPosterior)

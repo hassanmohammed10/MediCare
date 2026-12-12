@@ -1,18 +1,81 @@
 using DentalClinic.Domain.Exceptions;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Localization;
 
 namespace DentalClinic.API.Middleware;
 
 public sealed class GlobalExceptionHandler : IExceptionHandler
 {
+    private static readonly IReadOnlyDictionary<string, string> MessageResourceMap =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["One or more validation errors occurred."] = "Error.Detail.ValidationFailed",
+            ["Invalid email or password."] = "Msg.InvalidEmailOrPassword",
+            ["Invalid credentials."] = "Msg.InvalidCredentials",
+            ["Your account is deactivated. Contact the clinic administrator."] = "Msg.AccountDeactivated",
+            ["Account temporarily locked due to repeated failed attempts. Try again later."] = "Msg.AccountLockedOut",
+            ["Invalid refresh token."] = "Msg.InvalidRefreshToken",
+            ["Refresh token has expired."] = "Msg.RefreshTokenExpired",
+            ["Refresh token reuse detected. Session family has been revoked."] = "Msg.RefreshTokenReuse",
+            ["User account is inactive or no longer exists."] = "Msg.UserInactiveOrMissing",
+            ["Appointments cannot be scheduled in the past."] = "Msg.PastAppointment",
+            ["Appointments cannot be booked in the past."] = "Msg.PastAppointment",
+            ["Appointments cannot be rescheduled into the past."] = "Msg.PastAppointment",
+            ["Password confirmation does not match."] = "Msg.PasswordConfirmMismatch",
+            ["Passwords do not match."] = "Msg.PasswordConfirmMismatch",
+            ["Date of birth cannot be in the future."] = "Msg.DobInFuture",
+            ["A rejection reason is required when rejecting an appointment."] = "Msg.RejectionReasonRequired",
+            ["A cancellation reason is required when cancelling an appointment."] = "Msg.CancellationReasonRequired",
+            ["Patients may only access their own appointments."] = "Msg.PatientOwnAppointmentsOnly",
+            ["Patients may only book appointments for themselves."] = "Msg.PatientBookSelfOnly",
+            ["Patients may only cancel their own appointments."] = "Msg.PatientCancelSelfOnly",
+            ["Patients may only manage their own appointments."] = "Msg.PatientOwnAppointmentsOnly",
+            ["Patients may only access their own dental records."] = "Msg.PatientOwnRecordsOnly",
+            ["Patients may only access their own dental chart."] = "Msg.PatientOwnRecordsOnly",
+            ["Patients may only access their own dental treatment plans."] = "Msg.PatientOwnRecordsOnly",
+            ["Patients may only access their own prescriptions."] = "Msg.PatientOwnRecordsOnly",
+            ["Patients may only access their own profile."] = "Msg.PatientOwnProfileOnly",
+            ["Duration must be a multiple of 5 minutes."] = "Msg.DurationMultipleOf5",
+            ["Phone number must be 7-20 digits and may include +, spaces, hyphens, or parentheses."] = "Msg.InvalidPhoneFormat",
+            ["At least one medication item is required."] = "Msg.MedicationItemRequired",
+            ["At least one procedure item is required."] = "Msg.ProcedureItemRequired",
+            ["At least one role is required."] = "Msg.AtLeastOneRoleRequired",
+            ["Cannot remove Admin role from the last active clinic Admin."] = "Msg.CannotRemoveLastAdmin",
+            ["An invoice must contain at least one treatment item or custom line."] = "Msg.InvoiceRequiresItem",
+            ["Discount cannot be negative."] = "Msg.NegativeDiscount",
+            ["Void reason is required and cannot exceed 500 characters."] = "Msg.VoidReasonRequired",
+            ["Appointment cannot span multiple calendar days."] = "Msg.AppointmentSpansMultipleDays",
+            ["Schedules list is required."] = "Msg.SchedulesRequired",
+            ["Addendum text is required and cannot exceed 2000 characters."] = "Msg.AddendumRequired",
+            ["Chief complaint is required and cannot exceed 500 characters."] = "Msg.ChiefComplaintRequired",
+            ["Examination findings are required and cannot exceed 4000 characters."] = "Msg.ExamFindingsRequired"
+        };
+
+    private static readonly HashSet<string> IdentityErrorCodes = new(StringComparer.Ordinal)
+    {
+        "PasswordMismatch",
+        "PasswordTooShort",
+        "PasswordRequiresNonAlphanumeric",
+        "PasswordRequiresDigit",
+        "PasswordRequiresLower",
+        "PasswordRequiresUpper",
+        "DuplicateEmail",
+        "DuplicateUserName"
+    };
+
     private readonly ILogger<GlobalExceptionHandler> _logger;
     private readonly IHostEnvironment _env;
+    private readonly IStringLocalizer<SharedResource> _localizer;
 
-    public GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger, IHostEnvironment env)
+    public GlobalExceptionHandler(
+        ILogger<GlobalExceptionHandler> logger,
+        IHostEnvironment env,
+        IStringLocalizer<SharedResource> localizer)
     {
         _logger = logger;
         _env = env;
+        _localizer = localizer;
     }
 
     public async ValueTask<bool> TryHandleAsync(
@@ -24,44 +87,46 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
         {
             ValidationAppException valEx => (
                 StatusCodes.Status400BadRequest,
-                "Validation Failed",
-                valEx.Message,
-                valEx.Errors),
+                _localizer["Error.Title.ValidationFailed"].Value,
+                LocalizeMessage(valEx.Message),
+                LocalizeValidationErrors(valEx.Errors)),
 
             UnauthorizedException unauthEx => (
                 StatusCodes.Status401Unauthorized,
-                "Unauthorized",
-                unauthEx.Message,
+                _localizer["Error.Title.Unauthorized"].Value,
+                LocalizeMessage(unauthEx.Message),
                 (IReadOnlyDictionary<string, string[]>?)null),
 
             ForbiddenException forbEx => (
                 StatusCodes.Status403Forbidden,
-                "Forbidden",
-                forbEx.Message,
+                _localizer["Error.Title.Forbidden"].Value,
+                LocalizeMessage(forbEx.Message),
                 (IReadOnlyDictionary<string, string[]>?)null),
 
             NotFoundException notFoundEx => (
                 StatusCodes.Status404NotFound,
-                "Resource Not Found",
-                notFoundEx.Message,
+                _localizer["Error.Title.NotFound"].Value,
+                LocalizeMessage(notFoundEx.Message),
                 (IReadOnlyDictionary<string, string[]>?)null),
 
             ConflictException confEx => (
                 StatusCodes.Status409Conflict,
-                "Conflict",
-                confEx.Message,
+                _localizer["Error.Title.Conflict"].Value,
+                LocalizeMessage(confEx.Message),
                 (IReadOnlyDictionary<string, string[]>?)null),
 
             DomainException domEx => (
                 StatusCodes.Status422UnprocessableEntity,
-                "Business Rule Violation",
-                domEx.Message,
+                _localizer["Error.Title.BusinessRuleViolation"].Value,
+                LocalizeMessage(domEx.Message),
                 (IReadOnlyDictionary<string, string[]>?)null),
 
             _ => (
                 StatusCodes.Status500InternalServerError,
-                "Internal Server Error",
-                _env.IsDevelopment() ? exception.Message : "An unexpected error occurred while processing the request.",
+                _localizer["Error.Title.InternalServerError"].Value,
+                _env.IsDevelopment()
+                    ? exception.Message
+                    : _localizer["Error.Detail.Unexpected"].Value,
                 (IReadOnlyDictionary<string, string[]>?)null)
         };
 
@@ -93,5 +158,42 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
 
         await httpContext.Response.WriteAsJsonAsync(problem, cancellationToken);
         return true;
+    }
+
+    private string LocalizeMessage(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return message;
+
+        if (MessageResourceMap.TryGetValue(message, out var key))
+        {
+            var localized = _localizer[key];
+            if (!localized.ResourceNotFound)
+                return localized.Value;
+        }
+
+        return message;
+    }
+
+    private IReadOnlyDictionary<string, string[]> LocalizeValidationErrors(
+        IReadOnlyDictionary<string, string[]> errors)
+    {
+        var localized = new Dictionary<string, string[]>(errors.Count, StringComparer.Ordinal);
+        foreach (var (field, messages) in errors)
+        {
+            if (IdentityErrorCodes.Contains(field))
+            {
+                var identityRes = _localizer[$"Identity.{field}"];
+                if (!identityRes.ResourceNotFound)
+                {
+                    localized[field] = [identityRes.Value];
+                    continue;
+                }
+            }
+
+            localized[field] = messages.Select(LocalizeMessage).Distinct().ToArray();
+        }
+
+        return localized;
     }
 }

@@ -1,5 +1,6 @@
 using DentalClinic.Application.Common;
 using DentalClinic.Application.Interfaces;
+using DentalClinic.Domain.Constants;
 using DentalClinic.Domain.Entities;
 using DentalClinic.Domain.Exceptions;
 using FluentValidation;
@@ -50,6 +51,7 @@ public sealed class CreatePrescriptionValidator : AbstractValidator<CreatePrescr
     public CreatePrescriptionValidator()
     {
         RuleFor(x => x.PatientId).GreaterThan(0);
+        RuleFor(x => x.Notes).MaximumLength(500);
         RuleFor(x => x.Items).NotEmpty().WithMessage("At least one medication item is required.");
         RuleForEach(x => x.Items).ChildRules(i =>
         {
@@ -57,6 +59,8 @@ public sealed class CreatePrescriptionValidator : AbstractValidator<CreatePrescr
             i.RuleFor(m => m.Dosage).NotEmpty().MaximumLength(80);
             i.RuleFor(m => m.Frequency).NotEmpty().MaximumLength(100);
             i.RuleFor(m => m.DurationDays).GreaterThan(0).LessThanOrEqualTo(365);
+            i.RuleFor(m => m.Quantity).MaximumLength(40);
+            i.RuleFor(m => m.Instructions).MaximumLength(300);
         });
     }
 }
@@ -114,6 +118,7 @@ public class PrescriptionService : IPrescriptionService
 
     public async Task<IReadOnlyList<PrescriptionDto>> GetByPatientAsync(int patientId, CancellationToken ct = default)
     {
+        EnsurePatientSelfAccess(patientId);
         if (!await _db.Patients.AnyAsync(p => p.Id == patientId, ct))
             throw new NotFoundException(nameof(Patient), patientId);
 
@@ -137,7 +142,17 @@ public class PrescriptionService : IPrescriptionService
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw new NotFoundException(nameof(Prescription), id);
 
+        EnsurePatientSelfAccess(p.PatientId);
         return MapDto(p);
+    }
+
+    private void EnsurePatientSelfAccess(int targetPatientId)
+    {
+        bool isPatientOnly =
+            _currentUser.IsInRole(ClinicRoles.Patient) &&
+            !ClinicRoles.Staff.Any(r => _currentUser.IsInRole(r));
+        if (isPatientOnly && _currentUser.PatientId != targetPatientId)
+            throw new ForbiddenException("Patients may only view their own prescriptions.");
     }
 
     public async Task<PrescriptionDto> CreateAsync(CreatePrescriptionRequest request, CancellationToken ct = default)
@@ -146,6 +161,9 @@ public class PrescriptionService : IPrescriptionService
         var doctorId = _currentUser.DoctorId
             ?? throw new ForbiddenException("Only authenticated Doctors may issue prescriptions.");
 
+        if (!await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct))
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
+
         if (!await _db.Patients.AnyAsync(p => p.Id == request.PatientId, ct))
             throw new NotFoundException(nameof(Patient), request.PatientId);
 
@@ -153,39 +171,50 @@ public class PrescriptionService : IPrescriptionService
             !await _db.MedicalRecords.AnyAsync(m => m.Id == request.MedicalRecordId.Value && m.PatientId == request.PatientId, ct))
             throw new NotFoundException(nameof(MedicalRecord), request.MedicalRecordId.Value);
 
-        if (request.AppointmentId.HasValue &&
-            !await _db.Appointments.AnyAsync(a => a.Id == request.AppointmentId.Value && a.PatientId == request.PatientId, ct))
-            throw new NotFoundException(nameof(Appointment), request.AppointmentId.Value);
-
-        var now = _dateTime.UtcNow;
-        var nextNum = (await _db.Prescriptions.MaxAsync(p => (int?)p.Id, ct) ?? 0) + 1;
-
-        var rx = new Prescription
+        if (request.AppointmentId.HasValue)
         {
-            PrescriptionNumber = $"RX-{now:yyyy}-{nextNum:D4}",
-            PatientId = request.PatientId,
-            DoctorId = doctorId,
-            MedicalRecordId = request.MedicalRecordId,
-            AppointmentId = request.AppointmentId,
-            IssuedAtUtc = now,
-            Notes = request.Notes?.Trim()
-        };
+            var appt = await _db.Appointments.AsNoTracking()
+                .FirstOrDefaultAsync(a => a.Id == request.AppointmentId.Value && a.PatientId == request.PatientId, ct)
+                ?? throw new NotFoundException(nameof(Appointment), request.AppointmentId.Value);
 
-        foreach (var item in request.Items)
-        {
-            rx.Items.Add(new PrescriptionItem
-            {
-                MedicationName = item.MedicationName.Trim(),
-                Dosage = item.Dosage.Trim(),
-                Frequency = item.Frequency.Trim(),
-                DurationDays = item.DurationDays,
-                Quantity = item.Quantity?.Trim(),
-                Instructions = item.Instructions?.Trim()
-            });
+            if (appt.DoctorId != doctorId)
+                throw new ForbiddenException("Cannot link a prescription to another doctor's appointment.");
         }
 
-        _db.Prescriptions.Add(rx);
-        await _db.SaveChangesAsync(ct);
+        var now = _dateTime.UtcNow;
+        var rx = await _db.ExecuteInTransactionAsync(async innerCt =>
+        {
+            await _db.AcquireNamedLockAsync("DCMS_CodeGen_Prescription", innerCt);
+            var nextNum = (await _db.Prescriptions.MaxAsync(p => (int?)p.Id, innerCt) ?? 0) + 1;
+
+            var created = new Prescription
+            {
+                PrescriptionNumber = $"RX-{now:yyyy}-{nextNum:D4}",
+                PatientId = request.PatientId,
+                DoctorId = doctorId,
+                MedicalRecordId = request.MedicalRecordId,
+                AppointmentId = request.AppointmentId,
+                IssuedAtUtc = now,
+                Notes = request.Notes?.Trim()
+            };
+
+            foreach (var item in request.Items)
+            {
+                created.Items.Add(new PrescriptionItem
+                {
+                    MedicationName = item.MedicationName.Trim(),
+                    Dosage = item.Dosage.Trim(),
+                    Frequency = item.Frequency.Trim(),
+                    DurationDays = item.DurationDays,
+                    Quantity = item.Quantity?.Trim(),
+                    Instructions = item.Instructions?.Trim()
+                });
+            }
+
+            _db.Prescriptions.Add(created);
+            await _db.SaveChangesAsync(innerCt);
+            return created;
+        }, ct);
 
         await _audit.LogAsync("PrescriptionIssued", nameof(Prescription), rx.Id.ToString(), null, new { rx.PrescriptionNumber, request.PatientId }, ct: ct);
         return await GetByIdAsync(rx.Id, ct);

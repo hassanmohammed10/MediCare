@@ -185,22 +185,28 @@ public class EmployeeService : IEmployeeService
         await _validator.EnsureValidAsync(request, ct);
         await ValidateUserLinkAsync(request.UserId, null, ct);
 
-        var nextNum = (await _db.Employees.MaxAsync(e => (int?)e.Id, ct) ?? 0) + 1;
-        var entity = new Employee
+        var entity = await _db.ExecuteInTransactionAsync(async innerCt =>
         {
-            UserId = request.UserId,
-            EmployeeCode = $"EMP-{nextNum:D3}",
-            FullName = request.FullName.Trim(),
-            JobTitle = request.JobTitle.Trim(),
-            Phone = request.Phone.Trim(),
-            Email = request.Email?.Trim(),
-            HireDate = request.HireDate,
-            BaseSalary = request.BaseSalary,
-            IsActive = request.IsActive
-        };
+            await _db.AcquireNamedLockAsync("DCMS_CodeGen_Employee", innerCt);
+            var nextNum = (await _db.Employees.MaxAsync(e => (int?)e.Id, innerCt) ?? 0) + 1;
+            var created = new Employee
+            {
+                UserId = request.UserId,
+                EmployeeCode = $"EMP-{nextNum:D3}",
+                FullName = request.FullName.Trim(),
+                JobTitle = request.JobTitle.Trim(),
+                Phone = request.Phone.Trim(),
+                Email = request.Email?.Trim(),
+                HireDate = request.HireDate,
+                BaseSalary = request.BaseSalary,
+                IsActive = request.IsActive
+            };
 
-        _db.Employees.Add(entity);
-        await _db.SaveChangesAsync(ct);
+            _db.Employees.Add(created);
+            await _db.SaveChangesAsync(innerCt);
+            return created;
+        }, ct);
+
         await _audit.LogAsync("EmployeeCreated", nameof(Employee), entity.Id.ToString(), null, new { entity.EmployeeCode, entity.JobTitle }, ct: ct);
 
         return await GetByIdAsync(entity.Id, ct);
@@ -319,6 +325,10 @@ public class ClinicAdminService : IClinicAdminService
             throw new ValidationAppException("phone", "Phone is required and cannot exceed 30 characters.");
         if (string.IsNullOrWhiteSpace(request.Address) || request.Address.Trim().Length > 300)
             throw new ValidationAppException("address", "Address is required and cannot exceed 300 characters.");
+        if (!string.IsNullOrWhiteSpace(request.Email) && (request.Email.Trim().Length > 150 || !request.Email.Contains('@')))
+            throw new ValidationAppException("email", "Email must be a valid address and cannot exceed 150 characters.");
+        if (request.TaxRegistrationNumber is { Length: > 50 })
+            throw new ValidationAppException("taxRegistrationNumber", "Tax registration number cannot exceed 50 characters.");
         if (string.IsNullOrWhiteSpace(request.CurrencyCode) || request.CurrencyCode.Trim().Length > 10)
             throw new ValidationAppException("currencyCode", "Currency code is required and cannot exceed 10 characters.");
         if (request.DefaultSlotMinutes is <= 0 or > 120)

@@ -1,15 +1,51 @@
-import { useEffect, useState } from 'react';
-import { CreditCard, Plus, Printer, RotateCcw, Send } from 'lucide-react';
-import { apiFetch } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
-  INVOICE_STATUS,
-  PAYMENT_METHODS,
-  type Invoice,
-  type PagedResult,
-  type PatientSummary,
-  type Payment,
-  type TreatmentPlan
+  CreditCard,
+  FileText,
+  Plus,
+  Printer,
+  Receipt,
+  RotateCcw,
+  Send
+} from 'lucide-react';
+import { apiFetch } from '../api/client';
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  CodePill,
+  ConfirmReasonModal,
+  DataTableContainer,
+  FormField,
+  Input,
+  InvoiceStatusBadge,
+  Modal,
+  PageHeader,
+  PaginationBar,
+  SearchInput,
+  Select,
+  TabBar,
+  Table,
+  TableBody,
+  TableCell,
+  TableEmptyRow,
+  TableHead,
+  TableHeaderCell,
+  TableLoadingRow,
+  TableRow,
+  ToothBadge
+} from '../components/ui';
+import { useAuth } from '../context/AuthContext';
+import { useLanguage, type TranslationKey } from '../i18n';
+import type {
+  Invoice,
+  PagedResult,
+  PatientSummary,
+  Payment,
+  TreatmentPlan
 } from '../types/api';
 
 interface PrintableInvoice {
@@ -23,19 +59,56 @@ interface PrintableInvoice {
   patientAddress: string | null;
 }
 
+const INVOICE_STATUS_KEYS: Array<{ value: string; key: TranslationKey }> = [
+  { value: '1', key: 'status.invoice.1' },
+  { value: '2', key: 'status.invoice.2' },
+  { value: '3', key: 'status.invoice.3' },
+  { value: '4', key: 'status.invoice.4' },
+  { value: '5', key: 'status.invoice.5' }
+];
+
+const PAYMENT_METHOD_KEYS: Record<number, TranslationKey> = {
+  1: 'status.paymentMethod.1',
+  2: 'status.paymentMethod.2',
+  3: 'status.paymentMethod.3',
+  4: 'status.paymentMethod.4',
+  5: 'status.paymentMethod.5',
+  6: 'status.paymentMethod.6'
+};
+
 export function BillingPage() {
   const { hasRole } = useAuth();
+  const { t, formatCurrency, formatDateTime, formatNumber } = useLanguage();
   const canManageBilling = hasRole('Admin', 'Accountant');
 
   const [view, setView] = useState<'invoices' | 'payments'>('invoices');
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [loadingInvoices, setLoadingInvoices] = useState(true);
+  const [invoicePage, setInvoicePage] = useState(1);
+  const [invoiceTotalPages, setInvoiceTotalPages] = useState(1);
+  const [invoiceTotalCount, setInvoiceTotalCount] = useState(0);
+
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [loadingPayments, setLoadingPayments] = useState(false);
+  const [paymentPage, setPaymentPage] = useState(1);
+  const [paymentTotalPages, setPaymentTotalPages] = useState(1);
+  const [paymentTotalCount, setPaymentTotalCount] = useState(0);
+
+  const [currency, setCurrency] = useState('EGP');
+  const [invoiceSearch, setInvoiceSearch] = useState('');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState('');
   const [patients, setPatients] = useState<PatientSummary[]>([]);
   const [selectedPatientPlans, setSelectedPatientPlans] = useState<TreatmentPlan[]>([]);
+
   const [showCreate, setShowCreate] = useState(false);
   const [payingInvoice, setPayingInvoice] = useState<Invoice | null>(null);
+  const [voidingInvoice, setVoidingInvoice] = useState<Invoice | null>(null);
+  const [reversingPayment, setReversingPayment] = useState<Payment | null>(null);
   const [printable, setPrintable] = useState<PrintableInvoice | null>(null);
+
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [newInv, setNewInv] = useState({
     patientId: '',
@@ -53,21 +126,53 @@ export function BillingPage() {
     notes: ''
   });
 
-  const load = () => {
-    apiFetch<PagedResult<Invoice>>('/api/invoices?pageSize=50')
-      .then((res) => setInvoices(res.items))
-      .catch((e) => setError(e.message));
-    if (canManageBilling) {
-      apiFetch<PagedResult<Payment>>('/api/payments?pageSize=50')
-        .then((res) => setPayments(res.items))
-        .catch(() => {});
-    }
-  };
+  const load = useCallback(
+    (
+      searchTerm = invoiceSearch,
+      statusTerm = invoiceStatusFilter,
+      invPage = invoicePage,
+      payPage = paymentPage
+    ) => {
+      setLoadingInvoices(true);
+      const q = new URLSearchParams({ pageNumber: String(invPage), pageSize: '20' });
+      if (searchTerm.trim()) q.set('search', searchTerm.trim());
+      if (statusTerm) q.set('status', statusTerm);
+      apiFetch<PagedResult<Invoice>>(`/api/invoices?${q.toString()}`)
+        .then((res) => {
+          setInvoices(res.items);
+          setInvoiceTotalPages(Math.max(1, res.totalPages));
+          setInvoiceTotalCount(res.totalCount);
+        })
+        .catch((e) => setError(e.message))
+        .finally(() => setLoadingInvoices(false));
+
+      if (canManageBilling) {
+        setLoadingPayments(true);
+        apiFetch<PagedResult<Payment>>(`/api/payments?pageNumber=${payPage}&pageSize=20`)
+          .then((res) => {
+            setPayments(res.items);
+            setPaymentTotalPages(Math.max(1, res.totalPages));
+            setPaymentTotalCount(res.totalCount);
+          })
+          .catch(() => {})
+          .finally(() => setLoadingPayments(false));
+      }
+    },
+    [invoiceSearch, invoiceStatusFilter, invoicePage, paymentPage, canManageBilling]
+  );
 
   useEffect(() => {
-    load();
-    apiFetch<PagedResult<PatientSummary>>('/api/patients?pageSize=100').then((r) => setPatients(r.items)).catch(() => {});
+    apiFetch<PagedResult<PatientSummary>>('/api/patients?pageSize=100')
+      .then((r) => setPatients(r.items))
+      .catch(() => {});
+    apiFetch<{ currencyCode?: string }>('/api/clinic/settings')
+      .then((s) => s.currencyCode && setCurrency(s.currencyCode))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    load(invoiceSearch, invoiceStatusFilter, invoicePage, paymentPage);
+  }, [invoiceSearch, invoiceStatusFilter, invoicePage, paymentPage, load]);
 
   const handlePatientSelect = (pid: string) => {
     setNewInv({ ...newInv, patientId: pid, selectedItemIds: [] });
@@ -91,7 +196,10 @@ export function BillingPage() {
 
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
+    setSuccessMsg(null);
+    setSubmitting(true);
     try {
       await apiFetch('/api/invoices', {
         method: 'POST',
@@ -100,7 +208,14 @@ export function BillingPage() {
           treatmentPlanId: null,
           treatmentItemIds: newInv.selectedItemIds.length > 0 ? newInv.selectedItemIds : null,
           customLines: newInv.customDesc.trim()
-            ? [{ procedureId: null, description: newInv.customDesc, quantity: 1, unitPrice: Number(newInv.customPrice || 0) }]
+            ? [
+                {
+                  procedureId: null,
+                  description: newInv.customDesc,
+                  quantity: 1,
+                  unitPrice: Number(newInv.customPrice || 0)
+                }
+              ]
             : null,
           discountAmount: Number(newInv.discountAmount || 0),
           applyClinicTax: true,
@@ -110,26 +225,42 @@ export function BillingPage() {
         })
       });
       setShowCreate(false);
+      setNewInv({
+        patientId: '',
+        selectedItemIds: [],
+        customDesc: '',
+        customPrice: '',
+        discountAmount: '0',
+        issueImmediately: true
+      });
+      setSelectedPatientPlans([]);
+      setSuccessMsg(t('billing.createdSuccess'));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed creating invoice.');
+      setError(err instanceof Error ? err.message : t('billing.createFailed'));
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleIssueDraft = async (invId: number) => {
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiFetch(`/api/invoices/${invId}/issue`, { method: 'POST' });
+      setSuccessMsg(t('billing.issuedSuccess'));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Issue failed.');
+      setError(err instanceof Error ? err.message : t('billing.issueFailed'));
     }
   };
 
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!payingInvoice) return;
+    if (!payingInvoice || submitting) return;
     setError(null);
+    setSuccessMsg(null);
+    setSubmitting(true);
     try {
       await apiFetch('/api/payments', {
         method: 'POST',
@@ -144,24 +275,32 @@ export function BillingPage() {
       });
       setPayingInvoice(null);
       setPayForm({ amount: '', paymentMethod: 1, referenceNumber: '', notes: '' });
+      setSuccessMsg(t('billing.paidSuccess'));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Payment failed.');
+      setError(err instanceof Error ? err.message : t('billing.payFailed'));
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleReversePayment = async (p: Payment) => {
-    const reason = window.prompt(`Reason to reverse payment ${p.paymentNumber} (${p.amount} EGP):`);
-    if (!reason) return;
+  const handleConfirmReversePayment = async (reason: string) => {
+    if (!reversingPayment || submitting) return;
     setError(null);
+    setSuccessMsg(null);
+    setSubmitting(true);
     try {
-      await apiFetch(`/api/payments/${p.id}/reverse`, {
+      await apiFetch(`/api/payments/${reversingPayment.id}/reverse`, {
         method: 'POST',
         body: JSON.stringify({ reason })
       });
+      setReversingPayment(null);
+      setSuccessMsg(t('billing.reversedSuccess'));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reversal failed.');
+      setError(err instanceof Error ? err.message : t('billing.reverseFailed'));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -171,355 +310,720 @@ export function BillingPage() {
       const data = await apiFetch<PrintableInvoice>(`/api/invoices/${invId}/printable`);
       setPrintable(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed loading printable invoice.');
+      setError(err instanceof Error ? err.message : t('billing.printLoadFailed'));
     }
   };
 
-  const handleVoid = async (inv: Invoice) => {
-    const reason = window.prompt(`Reason to void ${inv.invoiceNumber}:`);
-    if (!reason) return;
+  const handleConfirmVoid = async (reason: string) => {
+    if (!voidingInvoice || submitting) return;
+    setError(null);
+    setSuccessMsg(null);
+    setSubmitting(true);
     try {
-      await apiFetch(`/api/invoices/${inv.id}/void`, {
+      await apiFetch(`/api/invoices/${voidingInvoice.id}/void`, {
         method: 'POST',
         body: JSON.stringify({ reason })
       });
+      setVoidingInvoice(null);
+      setSuccessMsg(t('billing.voidedSuccess'));
       load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Void failed.');
+      setError(err instanceof Error ? err.message : t('billing.voidFailed'));
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const unbilledItems = selectedPatientPlans.flatMap((tp) =>
     tp.items.filter((i) => !i.isInvoiced && i.status !== 4)
   );
+  const hasFilters = Boolean(invoiceSearch.trim() || invoiceStatusFilter);
 
   return (
-    <div className="space-y-5">
-      <div className="no-print flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Billing, Invoices & Payments</h1>
-          <p className="text-sm text-slate-500">Server-verified decimal totals, partial/full payments, reversals, and printable clinic invoices.</p>
-        </div>
-        <div className="flex items-center gap-2">
-          {canManageBilling && (
-            <div className="flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
-              <button onClick={() => setView('invoices')} className={`px-3 py-1.5 rounded font-semibold cursor-pointer ${view === 'invoices' ? 'bg-slate-900 text-white' : 'text-slate-600'}`}>Invoices</button>
-              <button onClick={() => setView('payments')} className={`px-3 py-1.5 rounded font-semibold cursor-pointer ${view === 'payments' ? 'bg-slate-900 text-white' : 'text-slate-600'}`}>Payments Ledger</button>
-            </div>
-          )}
-          {canManageBilling && (
-            <button
-              type="button"
-              onClick={() => setShowCreate(!showCreate)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold cursor-pointer"
-            >
-              <Plus className="w-4 h-4" /> New Invoice
-            </button>
-          )}
-        </div>
+    <div className="space-y-6">
+      <div className="no-print">
+        <PageHeader
+          title={t('billing.title')}
+          subtitle={t('billing.subtitle')}
+          actions={
+            canManageBilling && (
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<Plus className="w-4 h-4" />}
+                onClick={() => setShowCreate(true)}
+              >
+                {t('billing.newInvoiceBtn')}
+              </Button>
+            )
+          }
+        />
       </div>
 
       {error && (
-        <div className="no-print p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-sm">{error}</div>
+        <Alert className="no-print" variant="danger" dismissible onDismiss={() => setError(null)}>
+          {error}
+        </Alert>
+      )}
+      {successMsg && (
+        <Alert
+          className="no-print"
+          variant="success"
+          dismissible
+          onDismiss={() => setSuccessMsg(null)}
+        >
+          {successMsg}
+        </Alert>
       )}
 
-      {showCreate && canManageBilling && (
-        <form onSubmit={handleCreateInvoice} className="no-print bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-          <h2 className="text-sm font-bold text-slate-800">Generate Itemized Invoice</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <select
-              required
-              value={newInv.patientId}
-              onChange={(e) => handlePatientSelect(e.target.value)}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
-            >
-              <option value="">Select Patient...</option>
-              {patients.map((p) => (
-                <option key={p.id} value={p.id}>{p.patientCode} — {p.fullName}</option>
-              ))}
-            </select>
+      {/* Printable Clinic Invoice Sheet */}
+      {printable && (
+        <Card className="border-2 border-ink-400/40 p-6 sm:p-8 space-y-6">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-porcelain-200 pb-4">
+            <div className="space-y-1">
+              <Badge variant="primary" size="xs">
+                {t('billing.printHeaderTitle')}
+              </Badge>
+              <h2 className="text-xl font-bold text-ink-950">{printable.clinicName}</h2>
+              <p className="text-xs text-ink-500">
+                {printable.clinicAddress} · <span dir="ltr">{printable.clinicPhone}</span>
+              </p>
+              {printable.taxRegistrationNumber && (
+                <p className="text-xs text-ink-400 dcms-tabular">
+                  {t('billing.printTaxId', { taxId: printable.taxRegistrationNumber })}
+                </p>
+              )}
+            </div>
+            <div className="text-end space-y-1">
+              <CodePill code={printable.invoice.invoiceNumber} />
+              <div className="text-sm font-bold text-ink-900">
+                {printable.invoice.patientName}{' '}
+                <span className="text-xs font-normal text-ink-500">
+                  ({printable.invoice.patientCode})
+                </span>
+              </div>
+              <div dir="ltr" className="text-xs text-ink-500 dcms-tabular">
+                {printable.patientPhone}
+              </div>
+            </div>
+          </div>
 
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="Discount Amount (EGP)"
-              value={newInv.discountAmount}
-              onChange={(e) => setNewInv({ ...newInv, discountAmount: e.target.value })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            />
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHead>
+                <TableRow interactive={false}>
+                  <TableHeaderCell>{t('billing.printColDesc')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.printColQty')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.printColUnitPrice')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.printColLineTotal')}</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {printable.invoice.items.map((it) => (
+                  <TableRow key={it.id} interactive={false}>
+                    <TableCell className="font-medium text-ink-900">{it.description}</TableCell>
+                    <TableCell align="end" numeric>
+                      {formatNumber(it.quantity)}
+                    </TableCell>
+                    <TableCell align="end" numeric>
+                      {formatCurrency(it.unitPrice, printable.currencyCode)}
+                    </TableCell>
+                    <TableCell align="end" numeric className="font-bold text-ink-950">
+                      {formatCurrency(it.lineTotal, printable.currencyCode)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+
+          <div className="flex justify-end">
+            <div className="w-full sm:w-72 space-y-1.5 text-sm p-4 rounded-[12px] bg-porcelain-50 border border-porcelain-200">
+              <div className="flex justify-between gap-2 text-ink-700">
+                <span>{t('billing.printSubtotal')}:</span>
+                <span className="dcms-tabular">
+                  {formatCurrency(printable.invoice.subTotal, printable.currencyCode)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-ink-700">
+                <span>{t('billing.printDiscount')}:</span>
+                <span className="dcms-tabular">
+                  -{formatCurrency(printable.invoice.discountAmount, printable.currencyCode)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-ink-700">
+                <span>{t('billing.printTax')}:</span>
+                <span className="dcms-tabular">
+                  {formatCurrency(printable.invoice.taxAmount, printable.currencyCode)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 font-bold text-base text-ink-950 border-t border-porcelain-200 pt-2">
+                <span>{t('billing.colTotal')}:</span>
+                <span className="dcms-tabular">
+                  {formatCurrency(printable.invoice.totalAmount, printable.currencyCode)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-healthy-700 font-medium">
+                <span>{t('billing.colPaid')}:</span>
+                <span className="dcms-tabular">
+                  {formatCurrency(printable.invoice.paidAmount, printable.currencyCode)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 font-bold text-caution-700">
+                <span>{t('billing.colBalance')}:</span>
+                <span className="dcms-tabular">
+                  {formatCurrency(printable.invoice.balanceDue, printable.currencyCode)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="no-print flex flex-wrap justify-end gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              leftIcon={<Printer className="w-4 h-4" />}
+              onClick={() => window.print()}
+            >
+              {t('billing.printBtn')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setPrintable(null)}>
+              {t('billing.closePreviewBtn')}
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {canManageBilling && (
+        <div className="no-print">
+          <TabBar
+            activeId={view}
+            onChange={(id) => setView(id)}
+            tabs={[
+              {
+                id: 'invoices' as const,
+                label: t('billing.tabInvoices'),
+                icon: <FileText className="w-4 h-4" />,
+                count: invoiceTotalCount
+              },
+              {
+                id: 'payments' as const,
+                label: t('billing.tabPayments'),
+                icon: <Receipt className="w-4 h-4" />,
+                count: paymentTotalCount
+              }
+            ]}
+          />
+        </div>
+      )}
+
+      {/* ====================================================================
+          INVOICES TABLE
+         ==================================================================== */}
+      {view === 'invoices' ? (
+        <div className="no-print space-y-4">
+          <Card padding="sm">
+            <div className="flex flex-wrap items-center gap-3">
+              <SearchInput
+                value={invoiceSearch}
+                onChange={(e) => {
+                  setInvoiceSearch(e.target.value);
+                  setInvoicePage(1);
+                }}
+                onClear={() => {
+                  setInvoiceSearch('');
+                  setInvoicePage(1);
+                }}
+                placeholder={t('billing.searchPlaceholder')}
+                className="w-full sm:w-80"
+              />
+              <Select
+                value={invoiceStatusFilter}
+                onChange={(e) => {
+                  setInvoiceStatusFilter(e.target.value);
+                  setInvoicePage(1);
+                }}
+                className="w-full sm:w-52"
+              >
+                <option value="">{t('billing.allStatuses')}</option>
+                {INVOICE_STATUS_KEYS.map((st) => (
+                  <option key={st.value} value={st.value}>
+                    {t(st.key)}
+                  </option>
+                ))}
+              </Select>
+              {hasFilters && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setInvoiceSearch('');
+                    setInvoiceStatusFilter('');
+                    setInvoicePage(1);
+                  }}
+                >
+                  {t('common.clearFilters')}
+                </Button>
+              )}
+              <Badge variant="neutral" size="xs" className="ms-auto dcms-tabular">
+                {formatNumber(invoiceTotalCount)}
+              </Badge>
+            </div>
+          </Card>
+
+          <DataTableContainer
+            footer={
+              <PaginationBar
+                pageNumber={invoicePage}
+                totalPages={invoiceTotalPages}
+                totalCount={invoiceTotalCount}
+                pageSize={20}
+                onPageChange={setInvoicePage}
+              />
+            }
+          >
+            <Table>
+              <TableHead>
+                <TableRow interactive={false}>
+                  <TableHeaderCell>{t('billing.colInvoiceNo')}</TableHeaderCell>
+                  <TableHeaderCell>{t('billing.colPatient')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.colTotal')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.colPaid')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.colBalance')}</TableHeaderCell>
+                  <TableHeaderCell>{t('common.status')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('common.actions')}</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {loadingInvoices ? (
+                  <TableLoadingRow colSpan={7} />
+                ) : invoices.length === 0 ? (
+                  <TableEmptyRow colSpan={7} message={t('billing.emptyInvoices')} />
+                ) : (
+                  invoices.map((inv) => (
+                    <TableRow key={inv.id}>
+                      <TableCell>
+                        <CodePill code={inv.invoiceNumber} />
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Link
+                            to={`/patients/${inv.patientId}`}
+                            className="font-semibold text-clinical-700 hover:underline"
+                          >
+                            {inv.patientName}
+                          </Link>
+                          <CodePill code={inv.patientCode} />
+                        </div>
+                      </TableCell>
+                      <TableCell align="end" numeric className="font-semibold text-ink-900">
+                        {formatCurrency(inv.totalAmount, currency)}
+                      </TableCell>
+                      <TableCell align="end" numeric className="text-healthy-700 font-medium">
+                        {formatCurrency(inv.paidAmount, currency)}
+                      </TableCell>
+                      <TableCell align="end" numeric className="font-bold text-caution-700">
+                        {formatCurrency(inv.balanceDue, currency)}
+                      </TableCell>
+                      <TableCell>
+                        <InvoiceStatusBadge status={inv.status} />
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          {canManageBilling && inv.status === 1 && (
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              leftIcon={<Send className="w-3 h-3" />}
+                              onClick={() => void handleIssueDraft(inv.id)}
+                            >
+                              {t('billing.actionIssue')}
+                            </Button>
+                          )}
+                          {canManageBilling && (inv.status === 2 || inv.status === 3) && (
+                            <Button
+                              size="xs"
+                              variant="success"
+                              leftIcon={<CreditCard className="w-3 h-3" />}
+                              onClick={() => {
+                                setPayingInvoice(inv);
+                                setPayForm({
+                                  amount: String(inv.balanceDue),
+                                  paymentMethod: 1,
+                                  referenceNumber: '',
+                                  notes: ''
+                                });
+                              }}
+                            >
+                              {t('billing.actionPay')}
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            leftIcon={<Printer className="w-3 h-3" />}
+                            onClick={() => void handleOpenPrintable(inv.id)}
+                          >
+                            {t('billing.actionPrint')}
+                          </Button>
+                          {canManageBilling && inv.paidAmount === 0 && inv.status !== 5 && (
+                            <Button
+                              size="xs"
+                              variant="danger"
+                              leftIcon={<RotateCcw className="w-3 h-3" />}
+                              onClick={() => setVoidingInvoice(inv)}
+                            >
+                              {t('billing.actionVoid')}
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </DataTableContainer>
+        </div>
+      ) : (
+        /* ====================================================================
+            PAYMENTS LEDGER TABLE
+           ==================================================================== */
+        <div className="no-print">
+          <DataTableContainer
+            footer={
+              <PaginationBar
+                pageNumber={paymentPage}
+                totalPages={paymentTotalPages}
+                totalCount={paymentTotalCount}
+                pageSize={20}
+                onPageChange={setPaymentPage}
+              />
+            }
+          >
+            <Table>
+              <TableHead>
+                <TableRow interactive={false}>
+                  <TableHeaderCell>{t('billing.colPaymentNo')}</TableHeaderCell>
+                  <TableHeaderCell>{t('billing.colInvoiceNo')}</TableHeaderCell>
+                  <TableHeaderCell>{t('billing.colMethod')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('billing.colAmount')}</TableHeaderCell>
+                  <TableHeaderCell>{t('billing.colReference')}</TableHeaderCell>
+                  <TableHeaderCell>{t('billing.colDate')}</TableHeaderCell>
+                  <TableHeaderCell align="end">{t('common.actions')}</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {loadingPayments ? (
+                  <TableLoadingRow colSpan={7} />
+                ) : payments.length === 0 ? (
+                  <TableEmptyRow colSpan={7} message={t('billing.emptyPayments')} />
+                ) : (
+                  payments.map((p) => (
+                    <TableRow key={p.id}>
+                      <TableCell>
+                        <CodePill code={p.paymentNumber} />
+                      </TableCell>
+                      <TableCell>
+                        <CodePill code={p.invoiceNumber} />
+                      </TableCell>
+                      <TableCell className="text-ink-700">
+                        {PAYMENT_METHOD_KEYS[p.paymentMethod]
+                          ? t(PAYMENT_METHOD_KEYS[p.paymentMethod])
+                          : `#${p.paymentMethod}`}
+                      </TableCell>
+                      <TableCell
+                        align="end"
+                        numeric
+                        className={`font-bold ${
+                          p.isReversal ? 'text-alert-700' : 'text-healthy-700'
+                        }`}
+                      >
+                        {formatCurrency(p.amount, currency)}
+                      </TableCell>
+                      <TableCell className="text-xs text-ink-500">
+                        {p.referenceNumber ?? '—'}
+                      </TableCell>
+                      <TableCell className="text-xs text-ink-500 dcms-tabular">
+                        {formatDateTime(p.paidAtUtc)}
+                      </TableCell>
+                      <TableCell align="end" className="whitespace-nowrap">
+                        {!p.isReversal && !payments.some((r) => r.reversedPaymentId === p.id) && (
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            leftIcon={<RotateCcw className="w-3 h-3" />}
+                            onClick={() => setReversingPayment(p)}
+                          >
+                            {t('billing.actionReverse')}
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </DataTableContainer>
+        </div>
+      )}
+
+      {/* ====================================================================
+          CREATE INVOICE MODAL
+         ==================================================================== */}
+      <Modal
+        open={showCreate && canManageBilling}
+        onClose={() => setShowCreate(false)}
+        title={t('billing.createModalTitle')}
+        description={t('billing.createModalDesc')}
+        size="lg"
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setShowCreate(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              form="billing-create-form"
+              variant="primary"
+              size="sm"
+              loading={submitting}
+            >
+              {t('billing.saveInvoiceBtn')}
+            </Button>
+          </>
+        }
+      >
+        <form id="billing-create-form" onSubmit={handleCreateInvoice} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <FormField label={t('billing.fieldPatient')} htmlFor="inv-patient" required>
+              <Select
+                id="inv-patient"
+                required
+                value={newInv.patientId}
+                onChange={(e) => handlePatientSelect(e.target.value)}
+              >
+                <option value="">{t('billing.selectPatient')}</option>
+                {patients.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.patientCode} — {p.fullName}
+                  </option>
+                ))}
+              </Select>
+            </FormField>
+
+            <FormField
+              label={t('billing.fieldDiscount', { currency })}
+              htmlFor="inv-discount"
+            >
+              <Input
+                id="inv-discount"
+                type="number"
+                min="0"
+                step="0.01"
+                value={newInv.discountAmount}
+                onChange={(e) => setNewInv({ ...newInv, discountAmount: e.target.value })}
+              />
+            </FormField>
           </div>
 
           {unbilledItems.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-700">Unbilled Treatment Plan Procedures:</div>
+            <div className="space-y-2 p-3.5 rounded-[12px] bg-porcelain-50 border border-porcelain-200">
+              <div className="text-xs font-bold text-ink-700">
+                {t('billing.unbilledItemsHeading')}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {unbilledItems.map((ti) => (
-                  <label key={ti.id} className="flex items-center justify-between p-2 rounded-lg border border-slate-200 text-xs cursor-pointer">
-                    <span className="flex items-center gap-2">
+                  <label
+                    key={ti.id}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-[10px] border border-porcelain-200 bg-white text-xs cursor-pointer hover:border-clinical-500 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
                       <input
                         type="checkbox"
                         checked={newInv.selectedItemIds.includes(ti.id)}
                         onChange={() => toggleItem(ti.id)}
+                        className="w-4 h-4 rounded accent-clinical-600 shrink-0"
                       />
-                      <span>{ti.procedureNameSnapshot} {ti.toothNumber ? `(#${ti.toothNumber})` : ''}</span>
+                      <span className="truncate font-medium text-ink-900">
+                        {ti.procedureNameSnapshot}
+                      </span>
+                      {ti.toothNumber && <ToothBadge toothNumber={ti.toothNumber} />}
                     </span>
-                    <span className="font-bold">{ti.netPrice} EGP</span>
+                    <span className="font-bold text-ink-950 dcms-tabular shrink-0">
+                      {formatCurrency(ti.netPrice, currency)}
+                    </span>
                   </label>
                 ))}
               </div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
-              placeholder="Or Custom Line Item (e.g. Consultation Fee)"
-              value={newInv.customDesc}
-              onChange={(e) => setNewInv({ ...newInv, customDesc: e.target.value })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            />
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="Custom Unit Price (EGP)"
-              value={newInv.customPrice}
-              onChange={(e) => setNewInv({ ...newInv, customPrice: e.target.value })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            />
-          </div>
-
-          <div className="flex items-center justify-between">
-            <label className="flex items-center gap-2 text-xs text-slate-700">
-              <input
-                type="checkbox"
-                checked={newInv.issueImmediately}
-                onChange={(e) => setNewInv({ ...newInv, issueImmediately: e.target.checked })}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <FormField label={t('billing.fieldCustomDesc')} htmlFor="inv-custom-desc">
+              <Input
+                id="inv-custom-desc"
+                placeholder={t('billing.customDescPlaceholder')}
+                value={newInv.customDesc}
+                onChange={(e) => setNewInv({ ...newInv, customDesc: e.target.value })}
               />
-              Issue immediately (ready for payment)
-            </label>
-            <button type="submit" className="px-4 py-2 rounded-lg bg-teal-600 text-white text-sm font-semibold cursor-pointer">
-              Save Invoice
-            </button>
-          </div>
-        </form>
-      )}
-
-      {payingInvoice && (
-        <form onSubmit={handleRecordPayment} className="no-print bg-amber-50 p-5 rounded-xl border border-amber-300 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900">
-              Record Payment for {payingInvoice.invoiceNumber} — Balance Due: {payingInvoice.balanceDue.toLocaleString()} EGP
-            </h2>
-            <button type="button" onClick={() => setPayingInvoice(null)} className="text-xs text-slate-600 underline cursor-pointer">
-              Close
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <input
-              type="number"
-              required
-              min="0.01"
-              max={payingInvoice.balanceDue}
-              step="0.01"
-              placeholder="Amount"
-              value={payForm.amount}
-              onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
-            />
-            <select
-              value={payForm.paymentMethod}
-              onChange={(e) => setPayForm({ ...payForm, paymentMethod: Number(e.target.value) })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+            </FormField>
+            <FormField
+              label={t('billing.fieldCustomPrice', { currency })}
+              htmlFor="inv-custom-price"
             >
-              {Object.entries(PAYMENT_METHODS).map(([k, v]) => (
-                <option key={k} value={k}>{v}</option>
-              ))}
-            </select>
-            <input
-              placeholder="Receipt / Transaction Ref"
-              value={payForm.referenceNumber}
-              onChange={(e) => setPayForm({ ...payForm, referenceNumber: e.target.value })}
-              className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
-            />
-            <button type="submit" className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer">
-              Confirm Payment
-            </button>
+              <Input
+                id="inv-custom-price"
+                type="number"
+                min="0"
+                step="0.01"
+                value={newInv.customPrice}
+                onChange={(e) => setNewInv({ ...newInv, customPrice: e.target.value })}
+              />
+            </FormField>
           </div>
+
+          <Checkbox
+            checked={newInv.issueImmediately}
+            onChange={(e) => setNewInv({ ...newInv, issueImmediately: e.target.checked })}
+            label={t('billing.issueImmediatelyLabel')}
+            description={t('billing.issueImmediatelyHint')}
+          />
         </form>
-      )}
+      </Modal>
 
-      {/* Printable Invoice Preview (backed by GET /api/invoices/{id}/printable) */}
-      {printable && (
-        <div className="bg-white p-8 rounded-xl border-2 border-slate-300 space-y-5">
-          <div className="flex justify-between items-start border-b border-slate-200 pb-4">
-            <div>
-              <h2 className="text-xl font-bold text-slate-900">{printable.clinicName}</h2>
-              <p className="text-xs text-slate-500">{printable.clinicAddress} · {printable.clinicPhone}</p>
-              {printable.taxRegistrationNumber && (
-                <p className="text-xs text-slate-400">Tax ID: {printable.taxRegistrationNumber}</p>
-              )}
+      {/* ====================================================================
+          RECORD PAYMENT MODAL
+         ==================================================================== */}
+      <Modal
+        open={Boolean(payingInvoice)}
+        onClose={() => setPayingInvoice(null)}
+        title={
+          payingInvoice ? t('billing.payModalTitle', { invoice: payingInvoice.invoiceNumber }) : ''
+        }
+        description={
+          payingInvoice
+            ? t('billing.payModalDesc', {
+                balance: formatCurrency(payingInvoice.balanceDue, currency)
+              })
+            : ''
+        }
+        size="md"
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setPayingInvoice(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              form="billing-pay-form"
+              variant="success"
+              size="sm"
+              loading={submitting}
+            >
+              {t('billing.confirmPaymentBtn')}
+            </Button>
+          </>
+        }
+      >
+        {payingInvoice && (
+          <form id="billing-pay-form" onSubmit={handleRecordPayment} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <FormField
+                label={t('billing.fieldPayAmount', { currency })}
+                htmlFor="pay-amount"
+                required
+              >
+                <Input
+                  id="pay-amount"
+                  type="number"
+                  required
+                  min="0.01"
+                  max={payingInvoice.balanceDue}
+                  step="0.01"
+                  value={payForm.amount}
+                  onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
+                />
+              </FormField>
+
+              <FormField label={t('billing.fieldPayMethod')} htmlFor="pay-method" required>
+                <Select
+                  id="pay-method"
+                  value={payForm.paymentMethod}
+                  onChange={(e) =>
+                    setPayForm({ ...payForm, paymentMethod: Number(e.target.value) })
+                  }
+                >
+                  {Object.entries(PAYMENT_METHOD_KEYS).map(([k, key]) => (
+                    <option key={k} value={k}>
+                      {t(key)}
+                    </option>
+                  ))}
+                </Select>
+              </FormField>
             </div>
-            <div className="text-right">
-              <div className="font-mono font-bold text-lg">{printable.invoice.invoiceNumber}</div>
-              <div className="text-xs text-slate-600">{printable.invoice.patientName} ({printable.invoice.patientCode})</div>
-              <div className="text-xs text-slate-500">{printable.patientPhone}</div>
-            </div>
-          </div>
 
-          <table className="w-full text-sm">
-            <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
-              <tr>
-                <th className="py-2 text-left">Description</th>
-                <th className="py-2 text-right">Qty</th>
-                <th className="py-2 text-right">Unit Price</th>
-                <th className="py-2 text-right">Total</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {printable.invoice.items.map((it) => (
-                <tr key={it.id}>
-                  <td className="py-2">{it.description}</td>
-                  <td className="py-2 text-right">{it.quantity}</td>
-                  <td className="py-2 text-right">{it.unitPrice.toLocaleString()}</td>
-                  <td className="py-2 text-right font-semibold">{it.lineTotal.toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            <FormField label={t('billing.fieldPayRef')} htmlFor="pay-ref">
+              <Input
+                id="pay-ref"
+                placeholder={t('billing.payRefPlaceholder')}
+                value={payForm.referenceNumber}
+                onChange={(e) => setPayForm({ ...payForm, referenceNumber: e.target.value })}
+              />
+            </FormField>
 
-          <div className="flex justify-end">
-            <div className="w-64 space-y-1 text-sm">
-              <div className="flex justify-between"><span>Subtotal:</span><span>{printable.invoice.subTotal.toLocaleString()} {printable.currencyCode}</span></div>
-              <div className="flex justify-between"><span>Discount:</span><span>-{printable.invoice.discountAmount.toLocaleString()} {printable.currencyCode}</span></div>
-              <div className="flex justify-between"><span>Tax:</span><span>{printable.invoice.taxAmount.toLocaleString()} {printable.currencyCode}</span></div>
-              <div className="flex justify-between font-bold text-base border-t pt-1"><span>Total:</span><span>{printable.invoice.totalAmount.toLocaleString()} {printable.currencyCode}</span></div>
-              <div className="flex justify-between text-emerald-700"><span>Paid:</span><span>{printable.invoice.paidAmount.toLocaleString()} {printable.currencyCode}</span></div>
-              <div className="flex justify-between font-bold text-amber-700"><span>Balance Due:</span><span>{printable.invoice.balanceDue.toLocaleString()} {printable.currencyCode}</span></div>
-            </div>
-          </div>
+            <FormField label={t('billing.fieldPayNotes')} htmlFor="pay-notes">
+              <Input
+                id="pay-notes"
+                placeholder={t('billing.payNotesPlaceholder')}
+                value={payForm.notes}
+                onChange={(e) => setPayForm({ ...payForm, notes: e.target.value })}
+              />
+            </FormField>
+          </form>
+        )}
+      </Modal>
 
-          <div className="no-print flex gap-2 justify-end">
-            <button onClick={() => window.print()} className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer">
-              Print Invoice
-            </button>
-            <button onClick={() => setPrintable(null)} className="px-4 py-2 rounded-lg bg-slate-100 text-xs font-semibold cursor-pointer">
-              Close Preview
-            </button>
-          </div>
-        </div>
-      )}
+      {/* ====================================================================
+          AUDITED VOID INVOICE & REVERSE PAYMENT MODALS
+         ==================================================================== */}
+      <ConfirmReasonModal
+        open={Boolean(voidingInvoice)}
+        onClose={() => setVoidingInvoice(null)}
+        onConfirm={(reason) => void handleConfirmVoid(reason)}
+        title={
+          voidingInvoice ? t('billing.voidTitle', { invoice: voidingInvoice.invoiceNumber }) : ''
+        }
+        description={t('billing.voidDesc')}
+        reasonLabel={t('billing.voidReasonLabel')}
+        reasonPlaceholder={t('billing.voidReasonPlaceholder')}
+        confirmLabel={t('billing.voidConfirmBtn')}
+        confirmVariant="danger"
+        submitting={submitting}
+      />
 
-      {view === 'invoices' ? (
-        <div className="no-print bg-white rounded-xl border border-slate-200 overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-              <tr>
-                <th className="px-4 py-3">Invoice #</th>
-                <th className="px-4 py-3">Patient</th>
-                <th className="px-4 py-3">Total</th>
-                <th className="px-4 py-3">Paid</th>
-                <th className="px-4 py-3">Balance</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {invoices.length === 0 ? (
-                <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">No invoices recorded yet.</td></tr>
-              ) : invoices.map((inv) => {
-                const st = INVOICE_STATUS[inv.status];
-                return (
-                  <tr key={inv.id} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">{inv.invoiceNumber}</td>
-                    <td className="px-4 py-3">{inv.patientName} <span className="text-xs text-slate-400">({inv.patientCode})</span></td>
-                    <td className="px-4 py-3 font-semibold">{inv.totalAmount.toLocaleString()} EGP</td>
-                    <td className="px-4 py-3 text-emerald-700">{inv.paidAmount.toLocaleString()} EGP</td>
-                    <td className="px-4 py-3 font-bold text-amber-700">{inv.balanceDue.toLocaleString()} EGP</td>
-                    <td className="px-4 py-3">
-                      <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${st?.color}`}>{st?.label}</span>
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
-                      {canManageBilling && inv.status === 1 && (
-                        <button type="button" onClick={() => handleIssueDraft(inv.id)} className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 text-white text-xs font-semibold cursor-pointer">
-                          <Send className="w-3 h-3" /> Issue
-                        </button>
-                      )}
-                      {canManageBilling && (inv.status === 2 || inv.status === 3) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPayingInvoice(inv);
-                            setPayForm({ ...payForm, amount: String(inv.balanceDue) });
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
-                        >
-                          <CreditCard className="w-3 h-3" /> Pay
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleOpenPrintable(inv.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-xs font-semibold cursor-pointer"
-                      >
-                        <Printer className="w-3 h-3" /> Print
-                      </button>
-                      {canManageBilling && inv.paidAmount === 0 && inv.status !== 5 && (
-                        <button
-                          type="button"
-                          onClick={() => handleVoid(inv)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold cursor-pointer"
-                        >
-                          <RotateCcw className="w-3 h-3" /> Void
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="no-print bg-white rounded-xl border border-slate-200 overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-              <tr>
-                <th className="px-4 py-3">Payment #</th>
-                <th className="px-4 py-3">Invoice</th>
-                <th className="px-4 py-3">Method</th>
-                <th className="px-4 py-3">Amount</th>
-                <th className="px-4 py-3">Reference</th>
-                <th className="px-4 py-3">Date (UTC)</th>
-                <th className="px-4 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {payments.length === 0 ? (
-                <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">No payments recorded yet.</td></tr>
-              ) : payments.map((p) => (
-                <tr key={p.id}>
-                  <td className="px-4 py-3 font-mono text-xs font-bold">{p.paymentNumber}</td>
-                  <td className="px-4 py-3 font-mono text-xs">{p.invoiceNumber}</td>
-                  <td className="px-4 py-3">{PAYMENT_METHODS[p.paymentMethod] ?? p.paymentMethod}</td>
-                  <td className={`px-4 py-3 font-bold ${p.isReversal ? 'text-rose-700' : 'text-emerald-700'}`}>
-                    {p.amount.toLocaleString()} EGP
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-500">{p.referenceNumber ?? '—'}</td>
-                  <td className="px-4 py-3 text-xs text-slate-500">{new Date(p.paidAtUtc).toLocaleString()}</td>
-                  <td className="px-4 py-3 text-right">
-                    {!p.isReversal && !payments.some((r) => r.reversedPaymentId === p.id) && (
-                      <button type="button" onClick={() => handleReversePayment(p)} className="px-2.5 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold cursor-pointer">
-                        Reverse
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <ConfirmReasonModal
+        open={Boolean(reversingPayment)}
+        onClose={() => setReversingPayment(null)}
+        onConfirm={(reason) => void handleConfirmReversePayment(reason)}
+        title={
+          reversingPayment
+            ? t('billing.reverseTitle', { payment: reversingPayment.paymentNumber })
+            : ''
+        }
+        description={
+          reversingPayment
+            ? t('billing.reverseDesc', {
+                amount: formatCurrency(reversingPayment.amount, currency)
+              })
+            : ''
+        }
+        reasonLabel={t('billing.reverseReasonLabel')}
+        reasonPlaceholder={t('billing.reverseReasonPlaceholder')}
+        confirmLabel={t('billing.reverseConfirmBtn')}
+        confirmVariant="danger"
+        submitting={submitting}
+      />
     </div>
   );
 }

@@ -119,8 +119,12 @@ public class ProcedureService : IProcedureService
 
     private static void ValidateProcedure(UpsertProcedureRequest request)
     {
-        if (string.IsNullOrWhiteSpace(request.Code) || string.IsNullOrWhiteSpace(request.Name))
-            throw new ValidationAppException("procedure", "Code and Name are required.");
+        if (string.IsNullOrWhiteSpace(request.Code) || request.Code.Trim().Length > 30)
+            throw new ValidationAppException("code", "Procedure code is required and cannot exceed 30 characters.");
+        if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Trim().Length > 150)
+            throw new ValidationAppException("name", "Procedure name is required and cannot exceed 150 characters.");
+        if (!Enum.IsDefined(request.Category))
+            throw new ValidationAppException("category", "Invalid procedure category.");
         if (request.DefaultDurationMinutes <= 0)
             throw new ValidationAppException("defaultDurationMinutes", "Duration must be positive.");
         if (request.DefaultPrice < 0m)
@@ -246,6 +250,15 @@ public class TreatmentPlanService : ITreatmentPlanService
             .Include(tp => tp.Items).ThenInclude(i => i.AssignedDoctor)
             .AsQueryable();
 
+        if (IsPatientOnly())
+        {
+            var ownPatientId = _currentUser.PatientId
+                ?? throw new ForbiddenException("Your account is not linked to an active patient profile.");
+            if (patientId.HasValue && patientId.Value != ownPatientId)
+                throw new ForbiddenException("Patients may only access their own dental treatment plans.");
+            patientId = ownPatientId;
+        }
+
         if (patientId.HasValue) q = q.Where(tp => tp.PatientId == patientId.Value);
         if (doctorId.HasValue) q = q.Where(tp => tp.DoctorId == doctorId.Value);
         if (status.HasValue) q = q.Where(tp => tp.Status == status.Value);
@@ -277,6 +290,9 @@ public class TreatmentPlanService : ITreatmentPlanService
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw new NotFoundException(nameof(TreatmentPlan), id);
 
+        if (IsPatientOnly() && _currentUser.PatientId != tp.PatientId)
+            throw new ForbiddenException("Patients may only access their own dental treatment plans.");
+
         var itemIds = tp.Items.Select(i => i.Id).ToList();
         var invoicedIds = await _db.InvoiceItems.AsNoTracking()
             .Where(ii => ii.TreatmentItemId != null && !ii.IsVoided && itemIds.Contains(ii.TreatmentItemId.Value))
@@ -292,28 +308,37 @@ public class TreatmentPlanService : ITreatmentPlanService
         var doctorId = _currentUser.DoctorId
             ?? throw new ForbiddenException("Only authenticated Doctors may create treatment plans.");
 
+        if (!await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct))
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
+
         if (!await _db.Patients.AnyAsync(p => p.Id == request.PatientId && p.IsActive, ct))
             throw new NotFoundException("Active Patient", request.PatientId);
 
         var now = _dateTime.UtcNow;
-        var nextNum = (await _db.TreatmentPlans.MaxAsync(tp => (int?)tp.Id, ct) ?? 0) + 1;
-
-        var plan = new TreatmentPlan
+        var plan = await _db.ExecuteInTransactionAsync(async innerCt =>
         {
-            PlanNumber = $"TP-{now:yyyy}-{nextNum:D4}",
-            PatientId = request.PatientId,
-            DoctorId = doctorId,
-            Title = request.Title.Trim(),
-            ClinicalNotes = request.ClinicalNotes?.Trim(),
-            Status = request.InitialStatus is TreatmentPlanStatus.Draft or TreatmentPlanStatus.Proposed or TreatmentPlanStatus.Approved
-                ? request.InitialStatus
-                : TreatmentPlanStatus.Proposed
-        };
+            await _db.AcquireNamedLockAsync("DCMS_CodeGen_TreatmentPlan", innerCt);
+            var nextNum = (await _db.TreatmentPlans.MaxAsync(tp => (int?)tp.Id, innerCt) ?? 0) + 1;
 
-        await AddValidatedItemsAsync(plan, request.Items, doctorId, ct);
+            var created = new TreatmentPlan
+            {
+                PlanNumber = $"TP-{now:yyyy}-{nextNum:D4}",
+                PatientId = request.PatientId,
+                DoctorId = doctorId,
+                Title = request.Title.Trim(),
+                ClinicalNotes = request.ClinicalNotes?.Trim(),
+                Status = request.InitialStatus is TreatmentPlanStatus.Draft or TreatmentPlanStatus.Proposed or TreatmentPlanStatus.Approved
+                    ? request.InitialStatus
+                    : TreatmentPlanStatus.Proposed
+            };
 
-        _db.TreatmentPlans.Add(plan);
-        await _db.SaveChangesAsync(ct);
+            await AddValidatedItemsAsync(created, request.Items, doctorId, innerCt);
+
+            _db.TreatmentPlans.Add(created);
+            await _db.SaveChangesAsync(innerCt);
+            return created;
+        }, ct);
+
         await _audit.LogAsync("TreatmentPlanCreated", nameof(TreatmentPlan), plan.Id.ToString(), null, new { plan.PlanNumber, request.PatientId }, ct: ct);
 
         return await GetByIdAsync(plan.Id, ct);
@@ -331,10 +356,16 @@ public class TreatmentPlanService : ITreatmentPlanService
         var doctorId = _currentUser.DoctorId
             ?? throw new ForbiddenException("Only authenticated Doctors may modify treatment plans.");
 
+        if (!await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct))
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
+
         var plan = await _db.TreatmentPlans
             .Include(tp => tp.Items)
             .FirstOrDefaultAsync(tp => tp.Id == id, ct)
             ?? throw new NotFoundException(nameof(TreatmentPlan), id);
+
+        if (plan.DoctorId != doctorId)
+            throw new ForbiddenException("Only the authoring doctor may modify this treatment plan.");
 
         if (request.RowVersion is { Length: > 0 } && !plan.RowVersion.SequenceEqual(request.RowVersion))
             throw new ConflictException("Treatment plan was modified concurrently. Refresh and retry.");
@@ -346,7 +377,17 @@ public class TreatmentPlanService : ITreatmentPlanService
         plan.ClinicalNotes = request.ClinicalNotes?.Trim();
         if (request.Status == TreatmentPlanStatus.Cancelled)
         {
+            var planItemIds = plan.Items.Select(i => i.Id).ToList();
+            var hasActiveBilledItems = planItemIds.Count > 0 && await _db.InvoiceItems.AsNoTracking()
+                .AnyAsync(ii => ii.TreatmentItemId != null && !ii.IsVoided && planItemIds.Contains(ii.TreatmentItemId.Value), ct);
+            if (hasActiveBilledItems)
+                throw new ConflictException("Cannot cancel a treatment plan that has items on an active invoice. Void the invoice first.");
+
             plan.Status = TreatmentPlanStatus.Cancelled;
+            foreach (var item in plan.Items.Where(i => i.Status != TreatmentItemStatus.Completed))
+            {
+                item.Status = TreatmentItemStatus.Cancelled;
+            }
         }
         else if (plan.Status != TreatmentPlanStatus.Completed)
         {
@@ -370,8 +411,16 @@ public class TreatmentPlanService : ITreatmentPlanService
         UpdateTreatmentItemStatusRequest request,
         CancellationToken ct = default)
     {
-        _ = _currentUser.DoctorId
+        if (!Enum.IsDefined(request.Status))
+            throw new ValidationAppException("status", "Invalid treatment item status.");
+        if (request.Notes is { Length: > 500 })
+            throw new ValidationAppException("notes", "Item notes cannot exceed 500 characters.");
+
+        var doctorId = _currentUser.DoctorId
             ?? throw new ForbiddenException("Only authenticated Doctors may update procedure progress.");
+
+        if (!await _db.Doctors.AsNoTracking().AnyAsync(d => d.Id == doctorId && d.IsActive, ct))
+            throw new ForbiddenException("Your doctor profile is currently inactive. Contact the clinic administrator.");
 
         var plan = await _db.TreatmentPlans
             .Include(tp => tp.Items)
@@ -381,8 +430,19 @@ public class TreatmentPlanService : ITreatmentPlanService
         var item = plan.Items.FirstOrDefault(i => i.Id == itemId)
             ?? throw new NotFoundException(nameof(TreatmentItem), itemId);
 
+        if (plan.DoctorId != doctorId && item.AssignedDoctorId != doctorId)
+            throw new ForbiddenException("Only the authoring or assigned doctor may update this treatment procedure.");
+
         if (plan.Status == TreatmentPlanStatus.Cancelled)
             throw new ConflictException("Cannot update procedures on a cancelled treatment plan.");
+
+        if (request.Status == TreatmentItemStatus.Cancelled)
+        {
+            var isBilled = await _db.InvoiceItems.AsNoTracking()
+                .AnyAsync(ii => ii.TreatmentItemId == itemId && !ii.IsVoided, ct);
+            if (isBilled)
+                throw new ConflictException("Cannot cancel a treatment item that is billed on an active invoice. Void the invoice first.");
+        }
 
         var now = _dateTime.UtcNow;
         item.Status = request.Status;
@@ -461,6 +521,10 @@ public class TreatmentPlanService : ITreatmentPlanService
             });
         }
     }
+
+    private bool IsPatientOnly() =>
+        _currentUser.IsInRole(ClinicRoles.Patient) &&
+        !ClinicRoles.Staff.Any(r => _currentUser.IsInRole(r));
 
     private static TreatmentPlanDto MapDto(TreatmentPlan tp, HashSet<int> invoicedIds) =>
         new(

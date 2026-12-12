@@ -59,6 +59,16 @@ public class JwtTokenService : IJwtTokenService
             claims.Add(new Claim("doctor_id", user.DoctorId.Value.ToString()));
         }
 
+        if (user.PatientId.HasValue)
+        {
+            claims.Add(new Claim("patient_id", user.PatientId.Value.ToString()));
+        }
+
+        if (!string.IsNullOrEmpty(user.SecurityStamp))
+        {
+            claims.Add(new Claim("sstamp", user.SecurityStamp));
+        }
+
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_options.SigningKey));
         var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 

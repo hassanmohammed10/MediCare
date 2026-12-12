@@ -5,6 +5,7 @@ namespace DentalClinic.Domain.Entities;
 
 public class Patient : ConcurrencyAuditableEntity
 {
+    public int? UserId { get; set; }
     public string PatientCode { get; set; } = string.Empty;
     public string FirstName { get; set; } = string.Empty;
     public string LastName { get; set; } = string.Empty;
@@ -22,8 +23,20 @@ public class Patient : ConcurrencyAuditableEntity
     public string? MedicalNotes { get; set; }
     public bool IsActive { get; set; } = true;
 
-    public string FullName => $"{FirstName} {LastName}".Trim();
-    public bool HasMedicalAlerts => !string.IsNullOrWhiteSpace(Allergies) || !string.IsNullOrWhiteSpace(ChronicConditions);
+    public string FullName => string.IsNullOrWhiteSpace(LastName) || LastName.Trim() == "-"
+        ? FirstName.Trim()
+        : $"{FirstName} {LastName}".Trim();
+    public bool HasMedicalAlerts => IsMeaningfulAlert(Allergies) || IsMeaningfulAlert(ChronicConditions);
+
+    private static bool IsMeaningfulAlert(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return !trimmed.Equals("none", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Equals("n/a", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Equals("nil", StringComparison.OrdinalIgnoreCase)
+            && trimmed != "-";
+    }
 
     public ICollection<PatientAttachment> Attachments { get; set; } = [];
     public ICollection<Appointment> Appointments { get; set; } = [];
